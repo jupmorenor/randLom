@@ -8,6 +8,7 @@ import struct
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass
 from pathlib import Path
 
 from src.third_party.lom_decomp_compression.compressor import compress as _compress_overlay
@@ -51,6 +52,8 @@ _SAFE_ARTIFACT_IDS = (
 _SAFE_ARTIFACT_ID_SET = frozenset(_SAFE_ARTIFACT_IDS)
 
 _SCENE_TRANSITION_DEBUG_PREFIXES = frozenset(("BTL", "DMY", "MID"))
+# MON_LMP1 uses BTL_MENU's empty map despite its ordinary land prefix.
+_SCENE_TRANSITION_EXCLUDED_NAMES = frozenset(("MON_LMP1",))
 
 _FIELD_DIRECT_ARTIFACT_GRANTS = {
     "us": {
@@ -623,9 +626,9 @@ def _decode_event_instruction(
         fmt = _EVENT_FIXED_FORMATS[opcode]
         values = [read(code) for code in fmt]
         if opcode in (0x01, 0x02, 0x04, 0x05) and values[0]:
-            # The signed delta is relative to the instruction cursor after its
-            # operand, as in lom-decomp's branch_target(base + position, ...).
-            successors.append(position + values[0])
+            # FIELD adds the signed delta to the opcode address, not the cursor
+            # after its operands (lom-decomp event_scripts.branch_target).
+            successors.append(start + values[0])
         if opcode not in (0x00, 0x01, 0x2E):
             successors.append(position)
     elif opcode in _EVENT_PAIR_FIELDS:
@@ -639,7 +642,13 @@ def _decode_event_instruction(
             )
             if opcode == 0x85 and field_index == 0 and value is not None:
                 scene_operands.append((operand_offset, value, operand_width))
-        if opcode != 0x85:
+        terminal = opcode == 0x85
+        if opcode == 0x44:
+            _, subcommand, _ = _event_operand_end(
+                section, start + 2, kinds[0], nibble=True
+            )
+            terminal = subcommand == 0x4D
+        if not terminal:
             successors.append(position)
     elif opcode in _EVENT_TYPED_OPERANDS:
         descriptor = read("B")
@@ -699,12 +708,12 @@ def _decode_event_instruction(
             _error_message("error_unknown_event_opcode", opcode=f"0x{opcode:02X}")
         )
 
-    if opcode in (0x02, 0x04, 0x05):
-        successors.append(position)
     return position - start, scene_operands, successors
 
 
-def _event_scene_changes_after_story_actions(section: bytes) -> set[int]:
+def _event_scene_changes_after_story_actions(
+    section: bytes, entry_offsets: list[int] | None = None,
+) -> set[int]:
     """Find scene changes reachable after dialogue, combat, or progress actions.
 
     The result contains instruction offsets relative to the event-script section.
@@ -717,7 +726,8 @@ def _event_scene_changes_after_story_actions(section: bytes) -> set[int]:
     if table_size < 2 or table_size % 2 or table_size > len(section):
         return set()
     entries = struct.unpack_from(f"<{table_size // 2}H", section)
-    pending = [offset for offset in entries if table_size <= offset < len(section)]
+    pending = [offset for offset in (entries if entry_offsets is None else entry_offsets)
+               if table_size <= offset < len(section)]
     instructions: dict[int, tuple[int, tuple[int, ...]]] = {}
 
     def is_story_action(position: int, opcode: int) -> bool:
@@ -1177,51 +1187,173 @@ def _connected_components(
     return components
 
 
-def randomize_local_scene_transitions(
-    project_directory: str | Path, seed: int
-) -> int:
-    """Randomize ordinary room links within their source land.
+# A logical exit can have several opcode 0x85 sites (for example, two music
+# variants selected by quest progress). Keep them together during rewiring.
+@dataclass(frozen=True)
+class _SceneExit:
+    source: int
+    path: Path
+    # (instruction offset, operand kinds, operand values), absolute file offsets.
+    variants: tuple[tuple[int, tuple[int, ...], tuple[int, ...]], ...]
+    story: bool
+    # Map object variants in which an installed activator can reach this exit.
+    objects: frozenset[int] = frozenset((0,))
 
-    Scene IDs come from the ISO manifest's directory order. Destinations must
-    remain in the source scene's three-letter land prefix. World-map and
-    cross-land destinations are preserved. Destinations are permuted only
-    within their original weakly connected room group, and each accepted
-    permutation is checked to keep that group connected. A room is only a new
-    destination when it has an ordinary same-land exit. Scripted transitions
-    reachable after story actions are preserved.
+    @property
+    def values(self) -> tuple[int, ...]:
+        return self.variants[0][2]
+
+    @property
+    def target(self) -> int:
+        return self.values[0] & 0x7FFF
+
+
+def _map_marker_entries(data: bytes) -> tuple[frozenset[int], ...]:
+    """Read each FieldMapObject's marker labels from an MPD or compressed PRS.
+
+    FIELD loads maps at 0x80180000. The pointer at +0x20 selects the null-ended
+    object pointer array; object +0x0C selects its FieldMarkerDef linked list,
+    whose +0x14 halfword is the event entry used by field_check_marker_contact.
+    A malformed pointer cannot certify an exit and returns no marker entries.
+    """
+    try:
+        if data[:1] == b"\x01":
+            data = bytes(_decompress_overlay(data[1:]))
+        if not data.startswith(b"SKmapDat") or len(data) < 0x24:
+            return ()
+        base = 0x80180000
+
+        def offset(pointer: int, size: int) -> int:
+            result = pointer - base
+            if result < 0 or result + size > len(data):
+                raise ValueError("Invalid field map pointer")
+            return result
+
+        table = offset(struct.unpack_from("<I", data, 0x20)[0], 4)
+        objects = []
+        while True:
+            pointer = struct.unpack_from("<I", data, table)[0]
+            table += 4
+            if pointer == 0:
+                return tuple(objects)
+            obj = offset(pointer, 16)
+            marker = struct.unpack_from("<I", data, obj + 12)[0]
+            seen: set[int] = set()
+            entries: set[int] = set()
+            while marker:
+                if marker in seen:
+                    raise ValueError("Cyclic field marker list")
+                seen.add(marker)
+                record = offset(marker, 22)
+                label = struct.unpack_from("<h", data, record + 20)[0]
+                if label != -1:
+                    entries.add(label & 0x7FFF)
+                marker = struct.unpack_from("<I", data, record)[0]
+            objects.append(frozenset(entries))
+    except (ValueError, IndexError, struct.error):
+        return ()
+
+
+def _scene_map_paths(project: Path) -> list[Path]:
+    """Match CD_RES_FIELD_MAP_BASE: MAP0..MAP4 in manifest order, excluding FDATA."""
+    paths: list[Path] = []
+
+    def collect(element: ET.Element, parts: tuple[str, ...] = ()) -> None:
+        for child in element:
+            if child.tag == "dir":
+                collect(child, (*parts, child.get("name", "")))
+            elif (child.tag == "file" and len(parts) == 2
+                  and parts[0].upper() == "MAP"
+                  and parts[1].upper() in {"MAP0", "MAP1", "MAP2", "MAP3", "MAP4"}
+                  and Path(child.get("name", "")).suffix.upper() in {".MPD", ".PRS"}):
+                paths.append(project.joinpath(*parts, child.get("name", "")))
+
+    manifest = project / "legend_of_mana.xml"
+    if not manifest.is_file():
+        return paths
+    tree = ET.parse(manifest).getroot().find(".//directory_tree")
+    if tree is not None:
+        collect(tree)
+    return paths
+
+
+def _scene_activation_entries(
+    data: bytes, offsets: tuple[int, ...],
+    markers: tuple[frozenset[int], ...],
+) -> dict[int, set[int]]:
+    """Find installed event entry IDs, retaining save-condition alternatives.
+
+    Sources are map contact markers, enabled automatic/layout interactions and
+    valid rectangular script triggers (resource 6). Mere directory slots and
+    disabled interaction or parameter slots are not entry points.
+    """
+    common: set[int] = set()
+    layout, end = offsets[:2]
+    if end - layout >= 4:
+        count = struct.unpack_from("<I", data, layout)[0]
+        if end - layout == 4 + 48 * count:
+            for position in range(layout + 4, end, 48):
+                control, variable, minimum, maximum, _, _, enabled = struct.unpack_from(
+                    "<IHBBIHH", data, position
+                )
+                if minimum > maximum or (variable == 0 and not minimum <= 0 <= maximum):
+                    continue
+                kind = (control >> 4) & 15
+                if kind > 7:
+                    continue
+                scripts = struct.unpack_from("<16H", data, position + 16)
+                for slot in (0, 2, 3, 8, 12, 13, 14, 15):
+                    raw = scripts[slot]
+                    if raw == 0xFFFF:
+                        continue
+                    if slot == 0:
+                        active = bool(enabled & 3) and kind not in (1, 6) and bool(raw & 0x8000)
+                    elif slot == 15 and kind == 1:
+                        # Scene event initializers call field_start_interaction
+                        # directly, before the enabled-events mask is installed.
+                        active = bool(raw & 0x8000)
+                    else:
+                        active = bool(enabled & (1 << slot))
+                    if active:
+                        common.add(raw & 0x7FFF)
+    resources = _scene_resources(data)
+    if resources is not None:
+        for _, resource in resources[1]:
+            if len(resource) < 4 or struct.unpack_from("<H", resource)[0] != 6:
+                continue
+            count = struct.unpack_from("<H", resource, 2)[0]
+            if 4 + count * 12 > len(resource):
+                continue
+            for index in range(count):
+                x0, z0, x1, z1, command, _ = struct.unpack_from("<6H", resource, 4 + index * 12)
+                if command & 0x8000 and x0 <= x1 and z0 <= z1:
+                    common.add(command & 0x7FFF)
+    return {index: common | set(entries) for index, entries in enumerate(markers or (frozenset(),))}
+
+
+def _scene_transition_catalog(
+    project_directory: str | Path,
+) -> tuple[dict[int, Path], list[_SceneExit]]:
+    """Read exits reachable from installed activators, not all directory slots.
+
+    Group transitions sharing source, destination, destination object and spawn.
+    Audio-only alternatives are one exit; every variant is rewritten together.
+    A group is classified as scripted if any variant follows a story action.
+    This classification restricts doorway destinations, not global inclusion.
     """
     project = Path(project_directory).expanduser().resolve()
-    ana = project / "ANA"
-    manifest_scenes = _scene_paths_from_manifest(project)
-    scene_by_id = {
-        index: path for index, path in enumerate(manifest_scenes)
-        if path.is_file() and path.parent.parent.resolve() == ana.resolve()
+    ana = (project / "ANA").resolve()
+    scenes = {
+        index: path for index, path in enumerate(_scene_paths_from_manifest(project))
+        if path.is_file() and path.parent.parent.resolve() == ana
     }
-    eligible_scene_ids = {
-        scene_id for scene_id, path in scene_by_id.items()
-        if path.stem.split("_", 1)[0].upper()
-        not in _SCENE_TRANSITION_DEBUG_PREFIXES
-    }
-    if not scene_by_id:
+    if not scenes:
         raise RuntimeError(_error_message("error_manifest_field_scenes_missing"))
-
-    def is_scene_group(path: Path) -> bool:
-        group = path.parent.name.upper()
-        return group.startswith("INFO_") or group == "MAPINFO"
-
-    records: list[tuple[Path, int, int, int, str, int]] = []
-    nodes_by_location: dict[str, list[int]] = {}
-    for scene_id, path in scene_by_id.items():
-        if scene_id in eligible_scene_ids and is_scene_group(path):
-            location = path.stem.split("_", 1)[0].upper()
-            if location:
-                nodes_by_location.setdefault(location, []).append(scene_id)
-
-    for source_id, scene_path in scene_by_id.items():
-        if (source_id not in eligible_scene_ids or not scene_path.is_file()
-                or not is_scene_group(scene_path)):
-            continue
-        data = scene_path.read_bytes()
+    map_paths = _scene_map_paths(project)
+    marker_cache: dict[int, tuple[frozenset[int], ...]] = {}
+    exits: list[_SceneExit] = []
+    for source, path in scenes.items():
+        data = path.read_bytes()
         if len(data) < 40:
             continue
         offsets = struct.unpack_from("<10I", data)
@@ -1229,634 +1361,409 @@ def randomize_local_scene_transitions(
             offset > len(data) or offset % 4 for offset in offsets
         ):
             continue
-        section_start, section_end = offsets[1], offsets[2]
-        section = data[section_start:section_end]
-        protected_transitions = _event_scene_changes_after_story_actions(section)
+        base, end = offsets[1:3]
+        section = data[base:end]
         if len(section) < 2:
             continue
         table_size = struct.unpack_from("<H", section)[0]
         if table_size < 2 or table_size % 2 or table_size > len(section):
             continue
-        script_offsets = struct.unpack_from(f"<{table_size // 2}H", section)
-        pending = [offset for offset in script_offsets if table_size <= offset < len(section)]
-        visited: set[int] = set()
+        entries = struct.unpack_from(f"<{table_size // 2}H", section)
+        markers: tuple[frozenset[int], ...] = ()
+        actors_start, actors_end = offsets[5:7]
+        if actors_end - actors_start >= 8:
+            map_id = struct.unpack_from("<H", data, actors_start + 4)[0] & 0x7FFF
+            if map_id not in marker_cache:
+                marker_cache[map_id] = (
+                    _map_marker_entries(map_paths[map_id].read_bytes())
+                    if map_id < len(map_paths) and map_paths[map_id].is_file() else ()
+                )
+            markers = marker_cache[map_id]
+        activators = _scene_activation_entries(data, offsets, markers)
+        pending = [(entries[entry], obj) for obj, roots in activators.items()
+                   for entry in roots if entry < len(entries)]
+        visited: set[tuple[int, int]] = set()
+        protected = _event_scene_changes_after_story_actions(
+            section, [position for position, _ in pending]
+        )
+        groups: dict[tuple[int, int, int], dict[int, tuple]] = {}
+        active_objects: dict[tuple[int, int, int], set[int]] = {}
+        scripted: set[tuple[int, int, int]] = set()
         while pending:
-            pos = pending.pop()
-            if pos in visited or pos < table_size or pos >= len(section):
+            position, obj = pending.pop()
+            if (position, obj) in visited or not table_size <= position < len(section):
                 continue
-            visited.add(pos)
+            visited.add((position, obj))
             try:
-                instruction_size, operands, successors = _decode_event_instruction(section, pos)
-            except (ValueError, struct.error):
+                size, _, successors = _decode_event_instruction(section, position)
+            except (IndexError, ValueError, struct.error):
                 continue
-            if instruction_size <= 0:
+            pending.extend((target, obj) for target in successors)
+            if section[position] == 0x44:
+                descriptor = section[position + 1]
+                cursor, command, _ = _event_operand_end(section, position + 2, descriptor & 15, nibble=True)
+                _, reference, _ = _event_operand_end(section, cursor, descriptor >> 4, nibble=True)
+                if command == 0x1B and reference is not None and reference & 0x8000:
+                    entry = reference & 0x7FFF
+                    if entry < len(entries):
+                        pending.append((entries[entry], obj))
+            if size <= 0 or section[position] != 0x85:
                 continue
-            for operand_offset, destination, operand_width in operands:
-                if pos in protected_transitions:
-                    continue
-                destination_id = destination & 0x7FFF
-                destination_path = scene_by_id.get(destination_id)
-                if (destination_path is None or destination >= 0xFFFE
-                        or destination_id not in eligible_scene_ids):
-                    continue
-                # The origin prefix defines the land: using the old target's
-                # prefix here could redirect a doorway across land boundaries.
-                location = scene_path.stem.split("_", 1)[0].upper()
-                if not location:
-                    continue
-                absolute_operand = section_start + operand_offset
-                records.append((scene_path, absolute_operand, destination, source_id, location, operand_width))
-            pending.extend(target for target in successors if 0 <= target < len(section))
-
-    if not records:
-        raise RuntimeError(_error_message("error_no_local_scene_transitions"))
-
-    scenes_with_local_exits: dict[str, set[int]] = {}
-    for _, _, destination, source_id, location, width in records:
-        destination_id = destination & 0x7FFF
-        if width in (1, 2) and destination_id in nodes_by_location.get(location, ()):
-            scenes_with_local_exits.setdefault(location, set()).add(source_id)
-
-    adjacency_by_location: dict[str, dict[int, set[int]]] = {}
-    for index, (_, _, old_destination, source_id, location, operand_width) in enumerate(records):
-        destination_id = old_destination & 0x7FFF
-        if operand_width not in (1, 2) or destination_id not in nodes_by_location.get(location, []):
-            continue
-        graph = adjacency_by_location.setdefault(location, {
-            node: set() for node in nodes_by_location[location]
-        })
-        graph[source_id].add(destination_id)
-
-    component_by_location: dict[str, dict[int, int]] = {}
-    for location, nodes in nodes_by_location.items():
-        graph = adjacency_by_location.get(location, {node: set() for node in nodes})
-        component_by_location[location] = _connected_components(nodes, graph)
-
-    rng = random.Random(seed)
-    changed_by_path: dict[Path, bytearray] = {}
-    changed = 0
-    edge_groups: dict[tuple[str, int, int], list[int]] = {}
-    edge_indexes_by_component: dict[tuple[str, int], list[int]] = {}
-    for index, (_, _, old_destination, source_id, location, operand_width) in enumerate(records):
-        destination_id = old_destination & 0x7FFF
-        components = component_by_location.get(location, {})
-        if (operand_width not in (1, 2)
-                or components.get(source_id) != components.get(destination_id)):
-            continue
-        component_id = components[source_id]
-        edge_indexes_by_component.setdefault((location, component_id), []).append(index)
-        if destination_id in scenes_with_local_exits.get(location, set()):
-            edge_groups.setdefault((location, component_id, operand_width), []).append(index)
-
-    targets = [record[2] & 0x7FFF for record in records]
-    for (location, component_id, operand_width), indexes in edge_groups.items():
-        if len(indexes) < 2:
-            continue
-        nodes = [
-            node for node, component in component_by_location[location].items()
-            if component == component_id
-        ]
-        original_destinations = [targets[index] for index in indexes]
-        accepted: list[int] | None = None
-        # Preserve destination counts while trying different endpoint
-        # assignments. A candidate is accepted only if it keeps every room in
-        # this original group connected to the others.
-        for _ in range(512):
-            candidate = original_destinations.copy()
-            rng.shuffle(candidate)
-            if candidate == original_destinations:
+            descriptors = section[position + 1:position + 3]
+            if len(descriptors) != 2:
                 continue
-            candidate_by_index = dict(zip(indexes, candidate))
-            weak_graph = {node: set() for node in nodes}
-            for edge_index in edge_indexes_by_component[(location, component_id)]:
-                _, _, old_destination, source_id, _, _ = records[edge_index]
-                edge_dest = candidate_by_index.get(edge_index, targets[edge_index])
-                weak_graph[source_id].add(edge_dest)
-                weak_graph[edge_dest].add(source_id)
-            reached = {nodes[0]} if nodes else set()
-            pending_nodes = list(reached)
-            while pending_nodes:
-                current = pending_nodes.pop()
-                for neighbor in weak_graph[current] - reached:
-                    reached.add(neighbor)
-                    pending_nodes.append(neighbor)
-            if reached == set(nodes):
-                accepted = candidate
-                break
-        if accepted is None:
-            continue
-        for index, new_destination in zip(indexes, accepted):
-            if new_destination == targets[index]:
+            kinds = tuple(k for d in descriptors for k in (d & 15, d >> 4))
+            cursor = position + 3
+            values: list[int] = []
+            try:
+                for kind in kinds:
+                    cursor, value, width = _event_operand_end(
+                        section, cursor, kind, nibble=True
+                    )
+                    if value is None or width not in (0, 1, 2, 4) or cursor > len(section):
+                        break
+                    values.append(value)
+            except (IndexError, ValueError, struct.error):
                 continue
-            targets[index] = new_destination
-            changed += 1
+            if len(values) != 4 or kinds[0] not in (0, 1, 4):
+                continue
+            key = (values[0], values[1], values[3])
+            groups.setdefault(key, {})[position] = (base + position, kinds, tuple(values))
+            active_objects.setdefault(key, set()).add(obj)
+            if position in protected:
+                scripted.add(key)
+        for key, variants in groups.items():
+            exits.append(_SceneExit(source, path, tuple(sorted(variants.values())),
+                                    key in scripted, frozenset(active_objects[key])))
+    return scenes, exits
 
-    for index, (scene_path, operand_offset, old_destination, _, _, operand_width) in enumerate(records):
-        new_destination = targets[index]
-        if new_destination == (old_destination & 0x7FFF):
-            continue
-        mutable = changed_by_path.get(scene_path)
-        if mutable is None:
-            mutable = bytearray(scene_path.read_bytes())
-            changed_by_path[scene_path] = mutable
-        if operand_width == 1:
-            struct.pack_into("<B", mutable, operand_offset, new_destination & 0xFF)
-        else:
-            old_word = struct.unpack_from("<H", mutable, operand_offset)[0]
-            new_word = (old_word & 0x8000) | (new_destination & 0x7FFF)
-            struct.pack_into("<H", mutable, operand_offset, new_word)
 
-    for path, data in changed_by_path.items():
+def _exit_prefix(scenes: dict[int, Path], scene: int) -> str:
+    return scenes[scene].stem.split("_", 1)[0].upper()
+
+
+def _eligible_exit(scenes: dict[int, Path], exit: _SceneExit, *, special: bool = False) -> bool:
+    excluded = _SCENE_TRANSITION_DEBUG_PREFIXES | {"INIT"}
+    if (_exit_prefix(scenes, exit.source) in excluded
+            or scenes[exit.source].stem.upper() in _SCENE_TRANSITION_EXCLUDED_NAMES):
+        return False
+    destination = exit.values[0]
+    if destination in (0xFFFE, 0xFFFF):
+        return special
+    return (0 <= destination < 0xFFFE and exit.target in scenes
+            and _exit_prefix(scenes, exit.target) not in excluded
+            and scenes[exit.target].stem.upper() not in _SCENE_TRANSITION_EXCLUDED_NAMES)
+
+
+def _usable_scene_exit_indexes(
+    scenes: dict[int, Path], exits: list[_SceneExit], *, special: bool = False,
+) -> list[int]:
+    """Certify an outgoing activator in the exact destination map object.
+
+    A physical doorway cannot use an event-only escape as proof of an exit.
+    Scripted arrivals may use either type. Special destinations are considered
+    only when requested, since they leave FIELD rather than enter a map object.
+    """
+    candidates = [i for i, exit in enumerate(exits) if _eligible_exit(scenes, exit, special=special)]
+    # A preserved world-map exit is still a usable escape in non-extreme modes.
+    activatable = [i for i, exit in enumerate(exits) if _eligible_exit(scenes, exit, special=True)]
+    ordinary = {(exits[i].source, obj) for i in activatable if not exits[i].story
+                for obj in exits[i].objects}
+    all_exits = {(exits[i].source, obj) for i in activatable for obj in exits[i].objects}
+    return [i for i in candidates if exits[i].values[0] in (0xFFFE, 0xFFFF)
+            or (exits[i].target, exits[i].values[1]) in (all_exits if exits[i].story else ordinary)]
+
+
+def _encoded_exit(exit: _SceneExit, payload: _SceneExit) -> list[tuple[int, bytes]] | None:
+    """Encode a full destination without moving script bytes or branch offsets.
+
+    Implicit constants may switch between 0, 1 and 255 by changing their nibble.
+    Explicit operands retain their original width. All conditional variants must
+    be encodable, otherwise the entire logical exit remains untouched.
+    """
+    writes: list[tuple[int, bytes]] = []
+    for index, (position, kinds, _) in enumerate(exit.variants):
+        values = payload.variants[index % len(payload.variants)][2]
+        encoded_kinds = list(kinds)
+        body = bytearray()
+        for field, (kind, value) in enumerate(zip(kinds, values)):
+            if kind in (8, 9, 10):
+                implicit = {0: 8, 1: 9, 255: 10}.get(value)
+                if implicit is None:
+                    return None
+                encoded_kinds[field] = implicit
+            else:
+                fmt = {0: "<B", 1: "<H", 4: "<H", 2: "<i"}.get(kind)
+                if fmt is None:
+                    return None
+                try:
+                    body.extend(struct.pack(fmt, value))
+                except struct.error:
+                    return None
+        writes.append((position + 1, bytes((
+            encoded_kinds[0] | (encoded_kinds[1] << 4),
+            encoded_kinds[2] | (encoded_kinds[3] << 4),
+        )) + body))
+    return writes
+
+
+def _write_scene_exit_plan(exits: list[_SceneExit], plan: dict[int, int]) -> int:
+    """Build all changed files before writing; count physical opcode sites."""
+    changed: dict[Path, bytearray] = {}
+    count = 0
+    for index, donor in plan.items():
+        exit, payload = exits[index], exits[donor]
+        writes = _encoded_exit(exit, payload)
+        if writes is None:
+            raise ValueError(_error_message("error_incompatible_scene_transition_plan"))
+        if exit.path not in changed:
+            changed[exit.path] = bytearray(exit.path.read_bytes())
+        data = changed[exit.path]
+        for offset, raw in writes:
+            if data[offset:offset + len(raw)] != raw:
+                data[offset:offset + len(raw)] = raw
+                count += 1
+    for path, data in changed.items():
         path.write_bytes(data)
-    return changed
+    return count
 
 
-def randomize_global_scene_transitions_with_return(
-    project_directory: str | Path, seed: int
-) -> int:
-    """Swap reciprocal doorway links between lands while keeping each return."""
-    return _randomize_scene_transitions_with_return(
-        project_directory, seed, local_only=False
-    )
+def _exit_graph(exits: list[_SceneExit], indexes: list[int], plan: dict[int, int]) -> dict[int, set[int]]:
+    graph: dict[int, set[int]] = {}
+    for index in indexes:
+        exit = exits[index]
+        target = exits[plan.get(index, index)].target
+        graph.setdefault(exit.source, set()).add(target)
+        graph.setdefault(target, set())
+    return graph
 
 
-def randomize_local_scene_transitions_with_return(
-    project_directory: str | Path, seed: int
-) -> int:
-    """Swap reciprocal doorway links within each land while keeping each return."""
-    return _randomize_scene_transitions_with_return(
-        project_directory, seed, local_only=True
-    )
+def _reachable_scenes(graph: dict[int, set[int]], root: int) -> set[int]:
+    reached = {root}
+    pending = [root]
+    while pending:
+        for neighbor in graph.get(pending.pop(), ()):
+            if neighbor not in reached:
+                reached.add(neighbor)
+                pending.append(neighbor)
+    return reached
+
+
+def _strong_scene_components(graph: dict[int, set[int]]) -> dict[int, int]:
+    """Find strongly connected components without recursive Python calls."""
+    visited: set[int] = set()
+    finished: list[int] = []
+    for root in graph:
+        if root in visited:
+            continue
+        pending = [(root, False)]
+        while pending:
+            node, leaving = pending.pop()
+            if leaving:
+                finished.append(node)
+            elif node not in visited:
+                visited.add(node)
+                pending.append((node, True))
+                pending.extend((target, False) for target in graph[node] if target not in visited)
+    reverse = {node: set() for node in graph}
+    for node, targets in graph.items():
+        for target in targets:
+            reverse[target].add(node)
+    components: dict[int, int] = {}
+    for root in reversed(finished):
+        if root in components:
+            continue
+        component = len(components)
+        pending_nodes = [root]
+        components[root] = component
+        while pending_nodes:
+            for node in reverse[pending_nodes.pop()]:
+                if node not in components:
+                    components[node] = component
+                    pending_nodes.append(node)
+    return components
+
+
+def _permute_scene_exits(
+    exits: list[_SceneExit], indexes: list[int], rng: random.Random,
+    plan: dict[int, int], *, preserve_reachability: bool = False,
+) -> None:
+    """Permute compatible whole exits, preserving each source's story class."""
+    baseline = _exit_graph(exits, indexes, plan) if preserve_reachability else {}
+    reachable = {node: _reachable_scenes(baseline, node) for node in baseline}
+    # Swap complete destinations; invalid swaps leave the current plan intact.
+    shuffled = indexes.copy()
+    rng.shuffle(shuffled)
+    used: set[int] = set()
+    for index in shuffled:
+        if index in used:
+            continue
+        candidates = [other for other in shuffled if other != index and other not in used]
+        rng.shuffle(candidates)
+        for other in candidates:
+            if exits[index].story != exits[other].story:
+                continue
+            first, second = plan.get(index, index), plan.get(other, other)
+            if exits[first].target == exits[second].target:
+                continue
+            if (_encoded_exit(exits[index], exits[second]) is None
+                    or _encoded_exit(exits[other], exits[first]) is None):
+                continue
+            candidate = {**plan, index: second, other: first}
+            if preserve_reachability:
+                graph = _exit_graph(exits, indexes, candidate)
+                if any(not expected <= _reachable_scenes(graph, node)
+                       for node, expected in reachable.items()):
+                    continue
+            plan.update({index: second, other: first})
+            used.update((index, other))
+            break
+
+
+def randomize_local_scene_transitions(project_directory: str | Path, seed: int) -> int:
+    """Permute complete ordinary exits within a land, preserving reachability."""
+    scenes, exits = _scene_transition_catalog(project_directory)
+    groups: dict[str, list[int]] = {}
+    for index in _usable_scene_exit_indexes(scenes, exits):
+        exit = exits[index]
+        if not exit.story:
+            prefix = _exit_prefix(scenes, exit.source)
+            if prefix == _exit_prefix(scenes, exit.target):
+                groups.setdefault(prefix, []).append(index)
+    if not groups:
+        raise RuntimeError(_error_message("error_no_local_scene_transitions"))
+    rng = random.Random(seed)
+    plan: dict[int, int] = {}
+    for indexes in groups.values():
+        _permute_scene_exits(exits, indexes, rng, plan, preserve_reachability=True)
+    return _write_scene_exit_plan(exits, plan)
+
+
+def randomize_global_scene_transitions_with_return(project_directory: str | Path, seed: int) -> int:
+    """Rewire reciprocal doors globally, and permute scripted event exits."""
+    return _randomize_scene_transitions_with_return(project_directory, seed, local_only=False)
+
+
+def randomize_local_scene_transitions_with_return(project_directory: str | Path, seed: int) -> int:
+    """Rewire reciprocal ordinary doors within their original land."""
+    return _randomize_scene_transitions_with_return(project_directory, seed, local_only=True)
 
 
 def _randomize_scene_transitions_with_return(
-    project_directory: str | Path, seed: int, local_only: bool
+    project_directory: str | Path, seed: int, local_only: bool,
 ) -> int:
-    """Shuffle paired ordinary doorway links, optionally restricting one land.
+    """Pair logical doors, including all their conditional audio variants.
 
-    A reciprocal pair is accepted only when a scene has exactly one literal
-    transition to the other scene and that scene has exactly one literal
-    transition back. Two pairs are rewired together: each entry receives the
-    destination parameters of the counterpart doorway, including its object,
-    audio and spawn values. This makes the doorway reached on arrival point back
-    through the paired transition. Ambiguous, dynamic, and scripted event
-    transitions are kept.
+    Scripted one-way exits are a separate global pool: they are never used as
+    the return for a physical doorway. Existing event conditions remain intact.
     """
-    project = Path(project_directory).expanduser().resolve()
-    ana = project / "ANA"
-    manifest_scenes = _scene_paths_from_manifest(project)
-    scene_by_id = {
-        index: path for index, path in enumerate(manifest_scenes)
-        if path.is_file() and path.parent.parent.resolve() == ana.resolve()
-        and (path.parent.name.upper().startswith("INFO_")
-             or path.parent.name.upper() == "MAPINFO")
-    }
-    if not scene_by_id:
-        raise RuntimeError(_error_message("error_manifest_field_scenes_missing"))
-    non_land_prefixes = {
-        *_SCENE_TRANSITION_DEBUG_PREFIXES, "INIT"
-    }
-
-    # Each record is one 0x85 instruction and its four operands: scene, object,
-    # audio and spawn. A complete, compatible literal payload moves together.
-    records: list[
-        tuple[int, Path, tuple[tuple[int, int | None, int, bytes], ...]]
-    ] = []
-    transitions_by_pair: dict[tuple[int, int], list[int]] = {}
-    connectivity_edges: list[tuple[int, int]] = []
-    prefix_by_scene = {
-        scene_id: path.stem.split("_", 1)[0].upper()
-        for scene_id, path in scene_by_id.items()
-    }
-    for source_id, scene_path in scene_by_id.items():
-        data = scene_path.read_bytes()
-        if len(data) < 40:
-            continue
-        offsets = struct.unpack_from("<10I", data)
-        if offsets[0] != 40 or tuple(sorted(offsets)) != offsets or any(
-            offset > len(data) or offset % 4 for offset in offsets
-        ):
-            continue
-        section_start, section_end = offsets[1], offsets[2]
-        section = data[section_start:section_end]
-        protected_transitions = _event_scene_changes_after_story_actions(section)
-        if len(section) < 2:
-            continue
-        table_size = struct.unpack_from("<H", section)[0]
-        if table_size < 2 or table_size % 2 or table_size > len(section):
-            continue
-        script_offsets = struct.unpack_from(f"<{table_size // 2}H", section)
-        pending = [offset for offset in script_offsets if table_size <= offset < len(section)]
-        visited: set[int] = set()
-        while pending:
-            pos = pending.pop()
-            if pos in visited or pos < table_size or pos >= len(section):
-                continue
-            visited.add(pos)
-            try:
-                instruction_size, scene_operands, successors = _decode_event_instruction(
-                    section, pos
-                )
-            except (ValueError, struct.error):
-                continue
-            if instruction_size <= 0:
-                continue
-            for _, destination, _ in scene_operands:
-                if destination is None or destination >= 0xFFFE:
-                    continue
-                target_id = destination & 0x7FFF
-                same_land = prefix_by_scene[source_id] == prefix_by_scene.get(target_id)
-                if (target_id in scene_by_id
-                        and prefix_by_scene[source_id] not in non_land_prefixes
-                        and prefix_by_scene[target_id] not in non_land_prefixes
-                        and (not local_only or same_land)):
-                    connectivity_edges.append((source_id, target_id))
-            if section[pos] == 0x85 and pos not in protected_transitions:
-                descriptor_start = pos + 1
-                if descriptor_start + 2 > len(section):
-                    continue
-                descriptors = section[descriptor_start:descriptor_start + 2]
-                kinds = [kind for descriptor in descriptors
-                         for kind in (descriptor & 0xF, descriptor >> 4)]
-                operand_pos = descriptor_start + 2
-                fields: list[tuple[int, int | None, int, bytes]] = []
-                for kind in kinds:
-                    field_offset = operand_pos
-                    operand_pos, value, width = _event_operand_end(
-                        section, operand_pos, kind, nibble=True
-                    )
-                    raw_value = section[field_offset:operand_pos]
-                    fields.append((section_start + field_offset, value, width, raw_value))
-                if (len(fields) == 4 and all(field[1] is not None for field in fields)
-                        and all(field[2] in (0, 1, 2, 4) for field in fields)
-                        and fields[0][2] in (1, 2)
-                        and fields[3][2] in (0, 1, 2)):
-                    destination = fields[0][1]
-                    target_id = destination & 0x7FFF
-                    same_land = prefix_by_scene[source_id] == prefix_by_scene.get(target_id)
-                    if (destination < 0xFFFE and target_id in scene_by_id
-                            and prefix_by_scene[source_id] not in non_land_prefixes
-                            and prefix_by_scene[target_id] not in non_land_prefixes
-                            and (not local_only or same_land)):
-                        record_index = len(records)
-                        records.append((source_id, scene_path, tuple(fields)))
-                        transitions_by_pair.setdefault((source_id, target_id), []).append(
-                            record_index
-                        )
-            pending.extend(target for target in successors if 0 <= target < len(section))
-
-    # Only unique reverse links can be identified as the exact paired doorway
-    # from these scene scripts. Multiple links between the same rooms are
-    # ambiguous, so they remain untouched.
-    reciprocal_pairs: list[tuple[int, int, int, int]] = []
-    for (source_id, target_id), forward_indexes in transitions_by_pair.items():
-        if source_id >= target_id or len(forward_indexes) != 1:
-            continue
-        reverse_indexes = transitions_by_pair.get((target_id, source_id), [])
-        if len(reverse_indexes) != 1:
-            continue
-        reciprocal_pairs.append(
-            (source_id, target_id, forward_indexes[0], reverse_indexes[0])
-        )
-    if len(reciprocal_pairs) < 2:
-        error_key = (
-            "error_not_enough_local_reciprocal_door_pairs"
-            if local_only
-            else "error_not_enough_reciprocal_door_pairs"
-        )
-        raise RuntimeError(_error_message(error_key))
-
-    def fields_compatible(first: int, second: int) -> bool:
-        first_fields = records[first][2]
-        second_fields = records[second][2]
-        return all(
-            first_field[2] == second_field[2]
-            and (first_field[2] != 0 or first_field[1] == second_field[1])
-            for first_field, second_field in zip(first_fields, second_fields)
-        )
-
-    scene_nodes = [
-        scene_id for scene_id, prefix in prefix_by_scene.items()
-        if prefix not in non_land_prefixes
-    ]
-    edge_counts: dict[tuple[int, int], int] = {}
-    for source_id, target_id in connectivity_edges:
-        if (local_only
-                and prefix_by_scene[source_id] != prefix_by_scene[target_id]):
-            continue
-        edge = (min(source_id, target_id), max(source_id, target_id))
-        edge_counts[edge] = edge_counts.get(edge, 0) + 1
-
-    def component_map(counts: dict[tuple[int, int], int]) -> dict[int, int]:
-        adjacency = {scene_id: set() for scene_id in scene_nodes}
-        for (first, second), count in counts.items():
-            if count and first in adjacency and second in adjacency:
-                adjacency[first].add(second)
-                adjacency[second].add(first)
-        return _connected_components(scene_nodes, adjacency)
-
-    def swap_keeps_groups_connected(
-        a: int, b: int, x: int, y: int, left: int, right: int
-    ) -> bool:
-        before = component_map(edge_counts)
-        affected_components = {before[a], before[x]}
-        affected_nodes = {
-            node for node, component in before.items()
-            if component in affected_components
-        }
-        candidate = edge_counts.copy()
-        for edge in ((min(a, b), max(a, b)), (min(x, y), max(x, y))):
-            candidate[edge] = candidate.get(edge, 0) - 2
-        for edge in ((min(a, left), max(a, left)), (min(b, right), max(b, right))):
-            candidate[edge] = candidate.get(edge, 0) + 2
-        adjacency = {scene_id: set() for scene_id in affected_nodes}
-        for (first, second), count in candidate.items():
-            if count > 0 and first in adjacency and second in adjacency:
-                adjacency[first].add(second)
-                adjacency[second].add(first)
-        root = next(iter(affected_nodes), None)
-        if root is None:
-            return False
-        reached = {root}
-        pending = [root]
-        while pending:
-            current = pending.pop()
-            for neighbor in adjacency[current] - reached:
-                reached.add(neighbor)
-                pending.append(neighbor)
-        return reached == affected_nodes
-
+    scenes, exits = _scene_transition_catalog(project_directory)
+    eligible = _usable_scene_exit_indexes(scenes, exits)
+    ordinary = [i for i in eligible if not exits[i].story and (
+        not local_only or _exit_prefix(scenes, exits[i].source) == _exit_prefix(scenes, exits[i].target)
+    )]
+    by_pair: dict[tuple[int, int], list[int]] = {}
+    for index in ordinary:
+        exit = exits[index]
+        by_pair.setdefault((exit.source, exit.target), []).append(index)
+    pairs = []
+    for (source, target), forward in by_pair.items():
+        reverse = by_pair.get((target, source), [])
+        if source < target and len(forward) == len(reverse) == 1:
+            first, second = exits[forward[0]], exits[reverse[0]]
+            if first.values[1] in second.objects and second.values[1] in first.objects:
+                pairs.append((source, target, forward[0], reverse[0]))
     rng = random.Random(seed)
-    rng.shuffle(reciprocal_pairs)
+    rng.shuffle(pairs)
+    plan: dict[int, int] = {}
     consumed: set[int] = set()
-    new_payload_by_record: dict[int, int] = {}
-    for first_index, first_pair in enumerate(reciprocal_pairs):
+    baseline = _exit_graph(exits, ordinary, {})
+    components = _connected_components(list(baseline), baseline)
+    original_strong = _strong_scene_components(baseline)
+
+    def connected(candidate: dict[int, int], nodes: set[int]) -> bool:
+        graph = _exit_graph(exits, ordinary, candidate)
+        weak = {node: set(targets) for node, targets in graph.items()}
+        for node, targets in graph.items():
+            for target in targets:
+                weak.setdefault(target, set()).add(node)
+        if not nodes or not nodes <= _reachable_scenes(weak, min(nodes)):
+            return False
+        # Undirected connectivity alone can leave a one-way island. A swap of
+        # reciprocal edges must not split any previously mutual-reachable set.
+        strong = _strong_scene_components(graph)
+        assigned: dict[int, int] = {}
+        for node in nodes:
+            previous = original_strong[node]
+            if assigned.setdefault(previous, strong[node]) != strong[node]:
+                return False
+        return True
+
+    for first_index, (a, b, ab, ba) in enumerate(pairs):
         if first_index in consumed:
             continue
-        a, b, ab, ba = first_pair
-        selected: tuple[int, tuple[int, int, int, int]] | None = None
-        candidate_indexes = list(range(first_index + 1, len(reciprocal_pairs)))
-        rng.shuffle(candidate_indexes)
-        for second_index in candidate_indexes:
+        candidates = list(range(first_index + 1, len(pairs)))
+        rng.shuffle(candidates)
+        for second_index in candidates:
             if second_index in consumed:
                 continue
-            x, y, xy, yx = reciprocal_pairs[second_index]
+            x, y, xy, yx = pairs[second_index]
             if {a, b} & {x, y}:
                 continue
-            orientations = [(x, y, xy, yx, False), (y, x, yx, xy, True)]
+            orientations = [(x, y, xy, yx), (y, x, yx, xy)]
             rng.shuffle(orientations)
-            for left, right, left_to_right, right_to_left, _ in orientations:
+            selected = None
+            for left, right, lr, rl in orientations:
                 if local_only:
-                    # Local mode must keep both new reciprocal routes in the
-                    # land that owned the original doorway pair.
-                    if (prefix_by_scene[a] != prefix_by_scene[left]
-                            or prefix_by_scene[b] != prefix_by_scene[right]):
+                    if (_exit_prefix(scenes, a) != _exit_prefix(scenes, left)
+                            or _exit_prefix(scenes, b) != _exit_prefix(scenes, right)):
                         continue
-                else:
-                    # Global mode reconnects pairs across land-prefix groups.
-                    if (prefix_by_scene[a] == prefix_by_scene[left]
-                            or prefix_by_scene[b] == prefix_by_scene[right]):
-                        continue
-                # Exchange complete entry payloads so each arrival uses the
-                # spawn that leads back through the paired doorway.
-                assignments = (
-                    (ab, right_to_left), (right_to_left, ab),
-                    (ba, left_to_right), (left_to_right, ba),
-                )
-                if not all(fields_compatible(source, payload)
-                           for source, payload in assignments):
+                elif (_exit_prefix(scenes, a) == _exit_prefix(scenes, left)
+                      or _exit_prefix(scenes, b) == _exit_prefix(scenes, right)):
                     continue
-                if not swap_keeps_groups_connected(a, b, x, y, left, right):
+                assignments = {ab: rl, rl: ab, ba: lr, lr: ba}
+                if any(_encoded_exit(exits[i], exits[j]) is None for i, j in assignments.items()):
                     continue
-                selected = (second_index, assignments)
+                affected = {components[a], components[x]}
+                nodes = {node for node, component in components.items() if component in affected}
+                candidate = {**plan, **assignments}
+                if not connected(candidate, nodes):
+                    continue
+                selected = assignments
                 break
             if selected is not None:
+                plan.update(selected)
+                consumed.update((first_index, second_index))
+                # Recompute after each accepted swap, including merged groups.
+                graph = _exit_graph(exits, ordinary, plan)
+                components = _connected_components(list(graph), graph)
                 break
-        if selected is None:
-            continue
-        second_index, assignments = selected
-        x, y, _, _ = reciprocal_pairs[second_index]
-        left = int(records[assignments[0][1]][2][0][1]) & 0x7FFF
-        right = int(records[assignments[2][1]][2][0][1]) & 0x7FFF
-        for edge in ((min(a, b), max(a, b)), (min(x, y), max(x, y))):
-            edge_counts[edge] = edge_counts.get(edge, 0) - 2
-        for edge in ((min(a, left), max(a, left)), (min(b, right), max(b, right))):
-            edge_counts[edge] = edge_counts.get(edge, 0) + 2
-        consumed.update((first_index, second_index))
-        new_payload_by_record.update(assignments)
-
-    if not new_payload_by_record:
-        error_key = (
-            "error_no_compatible_local_return_door_pairs"
-            if local_only
-            else "error_no_compatible_return_door_pairs"
-        )
-        raise RuntimeError(_error_message(error_key))
-
-    changed_by_path: dict[Path, bytearray] = {}
-    changed_destinations = 0
-    for record_index, payload_index in new_payload_by_record.items():
-        _, path, current_fields = records[record_index]
-        _, _, payload_fields = records[payload_index]
-        if current_fields[0][1] != payload_fields[0][1]:
-            changed_destinations += 1
-        mutable = changed_by_path.get(path)
-        if mutable is None:
-            mutable = bytearray(path.read_bytes())
-            changed_by_path[path] = mutable
-        for (offset, _, width, _), (_, _, _, raw_value) in zip(
-            current_fields, payload_fields
-        ):
-            if width:
-                mutable[offset:offset + width] = raw_value
-
-    for path, data in changed_by_path.items():
-        path.write_bytes(data)
-    return changed_destinations
+    if not local_only:
+        scripted = [i for i in eligible if exits[i].story]
+        _permute_scene_exits(exits, scripted, rng, plan)
+    if not plan:
+        key = ("error_no_compatible_local_return_door_pairs" if local_only
+               else "error_no_compatible_return_door_pairs")
+        raise RuntimeError(_error_message(key))
+    return _write_scene_exit_plan(exits, plan)
 
 
-def randomize_extreme_global_scene_transitions(
-    project_directory: str | Path, seed: int
-) -> int:
-    """Permute complete compatible scene-transition payloads globally.
+def randomize_extreme_global_scene_transitions(project_directory: str | Path, seed: int) -> int:
+    """Permute global exits, including events and special literal destinations.
 
-    Scene entries and exits are treated as independent transitions: no reverse
-    link is created. Literal destinations may point to any indexed scene, the
-    world map (0xFFFF), or the title screen (0xFFFE). Scenes with BTL, DMY or
-    MID filename prefixes are excluded as both transition sources and ordinary
-    scene destinations. A scene is only a destination when it has an ordinary
-    outgoing transition. Scripted transitions reachable after story actions,
-    dynamic operands, and incompatible payloads are left untouched.
+    Ordinary doors only use arrivals in scenes with ordinary exits; scripted
+    exits use their own pool. No reciprocal link is imposed in this mode.
     """
-    project = Path(project_directory).expanduser().resolve()
-    ana = project / "ANA"
-    manifest_scenes = _scene_paths_from_manifest(project)
-    scene_by_id = {
-        index: path for index, path in enumerate(manifest_scenes)
-        if path.is_file() and path.parent.parent.resolve() == ana.resolve()
-        and (path.parent.name.upper().startswith("INFO_")
-             or path.parent.name.upper() == "MAPINFO")
-    }
-    if not scene_by_id:
-        raise RuntimeError(_error_message("error_manifest_field_scenes_missing"))
-
-    excluded_prefixes = _SCENE_TRANSITION_DEBUG_PREFIXES
-    prefix_by_scene = {
-        scene_id: path.stem.split("_", 1)[0].upper()
-        for scene_id, path in scene_by_id.items()
-    }
-    # (source scene, file, (offset, value, width, raw bytes)*, operand kinds)
-    records: list[
-        tuple[int, Path, tuple[tuple[int, int | None, int, bytes], ...], tuple[int, ...]]
-    ] = []
-    groups: dict[tuple[int, ...], list[int]] = {}
-
-    for source_id, scene_path in scene_by_id.items():
-        if prefix_by_scene[source_id] in excluded_prefixes:
-            continue
-        data = scene_path.read_bytes()
-        if len(data) < 40:
-            continue
-        offsets = struct.unpack_from("<10I", data)
-        if offsets[0] != 40 or tuple(sorted(offsets)) != offsets or any(
-            offset > len(data) or offset % 4 for offset in offsets
-        ):
-            continue
-        section_start, section_end = offsets[1], offsets[2]
-        section = data[section_start:section_end]
-        protected_transitions = _event_scene_changes_after_story_actions(section)
-        if len(section) < 2:
-            continue
-        table_size = struct.unpack_from("<H", section)[0]
-        if table_size < 2 or table_size % 2 or table_size > len(section):
-            continue
-        script_offsets = struct.unpack_from(f"<{table_size // 2}H", section)
-        pending = [offset for offset in script_offsets if table_size <= offset < len(section)]
-        visited: set[int] = set()
-
-        while pending:
-            pos = pending.pop()
-            if pos in visited or pos < table_size or pos >= len(section):
-                continue
-            visited.add(pos)
-            try:
-                instruction_size, _, successors = _decode_event_instruction(section, pos)
-            except (ValueError, struct.error):
-                continue
-            if instruction_size <= 0:
-                continue
-
-            if section[pos] == 0x85 and pos not in protected_transitions:
-                descriptor_start = pos + 1
-                if descriptor_start + 2 > len(section):
-                    continue
-                descriptors = section[descriptor_start:descriptor_start + 2]
-                kinds = tuple(
-                    kind for descriptor in descriptors
-                    for kind in (descriptor & 0xF, descriptor >> 4)
-                )
-                operand_pos = descriptor_start + 2
-                fields: list[tuple[int, int | None, int, bytes]] = []
-                for kind in kinds:
-                    field_offset = operand_pos
-                    try:
-                        operand_pos, value, width = _event_operand_end(
-                            section, operand_pos, kind, nibble=True
-                        )
-                    except (ValueError, struct.error):
-                        fields = []
-                        break
-                    if operand_pos > len(section):
-                        fields = []
-                        break
-                    fields.append((
-                        section_start + field_offset,
-                        value,
-                        width,
-                        section[field_offset:operand_pos],
-                    ))
-
-                if len(fields) == 4:
-                    destination = fields[0][1]
-                    target_eligible = False
-                    if destination in (0xFFFE, 0xFFFF):
-                        target_eligible = True
-                    elif destination is not None and 0 <= destination < 0xFFFE:
-                        target_id = destination & 0x7FFF
-                        target_eligible = (
-                            target_id in scene_by_id
-                            and prefix_by_scene[target_id] not in excluded_prefixes
-                        )
-                    compatible_literals = (
-                        all(field[1] is not None for field in fields)
-                        and all(field[2] in (0, 1, 2, 4) for field in fields)
-                        and fields[0][2] in (1, 2)
-                    )
-                    if target_eligible and compatible_literals:
-                        record_index = len(records)
-                        records.append((source_id, scene_path, tuple(fields), kinds))
-                        groups.setdefault(kinds, []).append(record_index)
-
-            pending.extend(target for target in successors if 0 <= target < len(section))
-
-    if not records:
+    scenes, exits = _scene_transition_catalog(project_directory)
+    indexes = _usable_scene_exit_indexes(scenes, exits, special=True)
+    if not indexes:
         raise RuntimeError(_error_message("error_no_global_scene_transitions"))
-
-    scenes_with_exits = {
-        source_id for source_id, _, fields, _ in records
-        if fields[0][1] == 0xFFFF
-        or (fields[0][1] is not None
-            and (fields[0][1] & 0x7FFF) in scene_by_id
-            and prefix_by_scene[fields[0][1] & 0x7FFF] not in excluded_prefixes)
-    }
     rng = random.Random(seed)
-    payload_for_record: dict[int, int] = {}
-    for indexes in groups.values():
-        eligible_indexes = [
-            index for index in indexes
-            if records[index][2][0][1] == 0xFFFF
-            or (records[index][2][0][1] is not None
-                and (records[index][2][0][1] & 0x7FFF) in scenes_with_exits)
-        ]
-        if len(eligible_indexes) < 2:
-            continue
-        shuffled_payloads = eligible_indexes.copy()
-        rng.shuffle(shuffled_payloads)
-        # Avoid leaving a whole group untouched when a derangement is possible.
-        for _ in range(10):
-            if any(
-                records[index][2][0][3] != records[payload][2][0][3]
-                for index, payload in zip(eligible_indexes, shuffled_payloads)
-            ):
-                break
-            rng.shuffle(shuffled_payloads)
-        payload_for_record.update(zip(eligible_indexes, shuffled_payloads))
-
-    changed_by_path: dict[Path, bytearray] = {}
-    changed = 0
-    for record_index, payload_index in payload_for_record.items():
-        _, path, current_fields, _ = records[record_index]
-        _, _, payload_fields, _ = records[payload_index]
-        if all(
-            current_field[3] == payload_field[3]
-            for current_field, payload_field in zip(current_fields, payload_fields)
-        ):
-            continue
-        changed += 1
-        mutable = changed_by_path.get(path)
-        if mutable is None:
-            mutable = bytearray(path.read_bytes())
-            changed_by_path[path] = mutable
-        for (offset, _, width, _), (_, _, _, raw_value) in zip(
-            current_fields, payload_fields
-        ):
-            if width:
-                mutable[offset:offset + width] = raw_value
-
+    plan: dict[int, int] = {}
+    _permute_scene_exits(exits, indexes, rng, plan)
+    changed = _write_scene_exit_plan(exits, plan)
     if not changed:
         raise RuntimeError(_error_message("error_seed_no_scene_transition_changes"))
-    for path, data in changed_by_path.items():
-        path.write_bytes(data)
     return changed
 
 

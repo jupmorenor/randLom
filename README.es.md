@@ -59,8 +59,10 @@ Activa **Cambio entre escenas** y selecciona uno de los modos excluyentes:
 
 - **Local**: intercambia destinos de habitaciones compatibles dentro de la misma tierra. Agrupa las escenas por el prefijo de su tierra e incluye archivos ubicados tanto en `INFO` como en `MAPINFO`. No conserva los pares de puertas de regreso.
 - **Local con retorno**: intercambia pares de puertas recíprocas compatibles dentro de la misma tierra, de modo que al volver por la puerta de llegada se regresa a la escena de origen.
-- **Global con retorno**: intercambia transiciones compatibles entre tierras, conservando la ruta emparejada para regresar a la escena de origen.
-- **Global extremo**: permuta transiciones compatibles de todo el juego, incluidas salidas al mapa del mundo y destinos especiales cuando es posible. No conserva una ruta de retorno.
+- **Global con retorno**: intercambia puertas recíprocas compatibles entre tierras y conserva su retorno emparejado. También aleatoriza las salidas de eventos en un conjunto separado; esas salidas no adquieren una puerta de regreso.
+- **Global extremo**: permuta transiciones compatibles de todo el juego, incluidas salidas de eventos, salidas al mapa del mundo y destinos especiales cuando es posible. No conserva una ruta de retorno.
+
+Los cuatro modos actualizan juntas las variantes condicionales de una salida y excluyen las escenas de debug (`BTL`, `DMY`, `MID`) y de inicialización (`INIT`). Los modos locales conservan las salidas de eventos y al mapa del mundo. Escena, objeto, audio y punto de aparición del destino se trasladan juntos sin cambiar el tamaño de los scripts. Los modos globales separan las puertas de las salidas de eventos para evitar asignar a una puerta una llegada cuya única salida sea un evento. Las condiciones de los eventos se conservan: llegar a una escena no fuerza sus diálogos ni sus jefes, y esta comprobación estática no garantiza el progreso de la historia. El retorno se conserva en las puertas emparejadas, no en las salidas de evento de un solo sentido.
 
 ### Validación
 

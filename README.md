@@ -59,8 +59,10 @@ Enable **Scene transitions** and choose one of the mutually exclusive modes:
 
 - **Local**: shuffles compatible room destinations within the same land. Scene files are grouped by their land prefix, including scenes stored under both `INFO` and `MAPINFO`. It does not preserve paired return doors.
 - **Local with return**: shuffles compatible reciprocal door pairs within the same land, so returning through the arrival doorway leads back to the scene you left.
-- **Global with return**: shuffles compatible transitions across lands while keeping the paired route back to the source scene.
-- **Global extreme**: permutes compatible transitions across the game, including world-map exits and special destinations where possible. It does not preserve a return route.
+- **Global with return**: shuffles compatible reciprocal doors across lands while keeping their paired return. Event exits are also randomized in a separate pool; those exits do not gain a return door.
+- **Global extreme**: permutes compatible transitions across the game, including event exits, world-map exits and special destinations where possible. It does not preserve a return route.
+
+All four modes update conditional variants of a logical exit together and exclude debug scenes (`BTL`, `DMY`, `MID`) and initialization scenes (`INIT`). Local modes preserve scripted event exits and world-map exits. A destination's scene, object, audio and spawn travel together without changing script sizes. Global modes keep ordinary doors separate from event exits so a doorway is not assigned an arrival that only has a scripted way out. Event conditions are preserved: reaching a scene does not force its dialogue or boss event to run, and this static check cannot guarantee story progression. The return guarantee applies to the paired doors, not to one-way event exits.
 
 ### Disc-image validation
 
