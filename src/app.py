@@ -335,7 +335,7 @@ class MainWindow(QMainWindow):
         self._extraction_worker: _ExtractionWorker | None = None
         self._build_worker: _BuildWorker | None = None
         self._progress_dialog: _GenerationProgressDialog | None = None
-        self._option_help_buttons: list[tuple[QToolButton, str]] = []
+        self._option_tooltip_buttons: list[tuple[QToolButton, str]] = []
         self.language_toolbar = QToolBar()
         self.language_toolbar.setMovable(False)
         self.addToolBar(self.language_toolbar)
@@ -350,7 +350,11 @@ class MainWindow(QMainWindow):
         self.language_action_group = QActionGroup(self)
         self.language_action_group.setExclusive(True)
         self.language_actions: dict[str, QAction] = {}
-        for language_code, label_key in (("en", "english"), ("es", "spanish")):
+        for language_code, label_key in (
+            ("en", "english"),
+            ("es", "spanish"),
+            ("ja", "japanese"),
+        ):
             action = QAction(get_text(label_key), self)
             action.setCheckable(True)
             action.triggered.connect(
@@ -457,7 +461,9 @@ class MainWindow(QMainWindow):
         )
         artifacts_and_lands_layout.addLayout(
             self._help_option_row(
-                self.randomize_artifacts_checkbox, "help_randomize_artifacts"
+                self.randomize_artifacts_checkbox,
+                "help_randomize_artifacts",
+                warning_tooltip_key="risk_artifacts",
             )
         )
         artifacts_and_lands_layout.addLayout(
@@ -491,15 +497,29 @@ class MainWindow(QMainWindow):
             get_text("scene_global_extreme")
         )
         scene_mode_options = (
-            (self.scene_change_local_radio, "help_scene_local"),
-            (self.scene_change_local_return_radio, "help_scene_local_return"),
-            (self.scene_change_global_return_radio, "help_scene_global_return"),
-            (self.scene_change_global_extreme_radio, "help_scene_global_extreme"),
+            (self.scene_change_local_radio, "help_scene_local", "risk_scene_local"),
+            (
+                self.scene_change_local_return_radio,
+                "help_scene_local_return",
+                "risk_scene_local_return",
+            ),
+            (
+                self.scene_change_global_return_radio,
+                "help_scene_global_return",
+                "risk_scene_global_return",
+            ),
+            (
+                self.scene_change_global_extreme_radio,
+                "help_scene_global_extreme",
+                "risk_scene_global_extreme",
+            ),
         )
-        for radio_button, help_key in scene_mode_options:
+        for radio_button, help_key, risk_key in scene_mode_options:
             self.scene_change_mode_group.addButton(radio_button)
             scene_change_layout.addLayout(
-                self._help_option_row(radio_button, help_key)
+                self._help_option_row(
+                    radio_button, help_key, warning_tooltip_key=risk_key
+                )
             )
         self.scene_change_local_radio.setChecked(True)
         self.scene_change_group.setVisible(False)
@@ -532,28 +552,50 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(get_text(self._status_key))
 
     def _help_option_row(
-        self, option: QWidget, tooltip_key: str
+        self,
+        option: QWidget,
+        tooltip_key: str,
+        warning_tooltip_key: str | None = None,
     ) -> QHBoxLayout:
-        """Place a small question-mark tooltip button beside an option."""
+        """Place help and optional risk tooltip buttons beside an option."""
         row = QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(6)
         row.addWidget(option)
 
-        help_button = QToolButton()
-        help_button.setText("?")
-        help_button.setFixedSize(18, 18)
-        help_button.setAutoRaise(True)
-        help_button.setCursor(Qt.CursorShape.WhatsThisCursor)
-        help_button.setToolTip(get_text(tooltip_key))
-        help_button.setStyleSheet(
-            "QToolButton { border: 1px solid palette(mid); border-radius: 9px; "
-            "font-weight: bold; padding: 0px; }"
-        )
-        row.addWidget(help_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._add_option_tooltip_button(row, "?", tooltip_key, warning=False)
+        if warning_tooltip_key is not None:
+            self._add_option_tooltip_button(
+                row, "!", warning_tooltip_key, warning=True
+            )
         row.addStretch(1)
-        self._option_help_buttons.append((help_button, tooltip_key))
         return row
+
+    def _add_option_tooltip_button(
+        self,
+        row: QHBoxLayout,
+        icon: str,
+        tooltip_key: str,
+        warning: bool,
+    ) -> None:
+        button = QToolButton()
+        button.setText(icon)
+        button.setFixedSize(18, 18)
+        button.setAutoRaise(True)
+        button.setCursor(Qt.CursorShape.WhatsThisCursor)
+        button.setToolTip(get_text(tooltip_key))
+        if warning:
+            button.setStyleSheet(
+                "QToolButton { color: #b45309; border: 1px solid #d97706; "
+                "border-radius: 9px; font-weight: bold; padding: 0px; }"
+            )
+        else:
+            button.setStyleSheet(
+                "QToolButton { border: 1px solid palette(mid); border-radius: 9px; "
+                "font-weight: bold; padding: 0px; }"
+            )
+        row.addWidget(button, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._option_tooltip_buttons.append((button, tooltip_key))
 
     def _select_language(self, language_code: str) -> None:
         set_language(language_code)
@@ -565,6 +607,7 @@ class MainWindow(QMainWindow):
         self.language_button.setText(get_text("language_menu"))
         self.language_actions["en"].setText(get_text("english"))
         self.language_actions["es"].setText(get_text("spanish"))
+        self.language_actions["ja"].setText(get_text("japanese"))
         self.language_actions[get_language()].setChecked(True)
 
         self.file_path.setPlaceholderText(get_text("file_placeholder"))
@@ -605,8 +648,8 @@ class MainWindow(QMainWindow):
         self.scene_change_global_extreme_radio.setText(
             get_text("scene_global_extreme")
         )
-        for help_button, tooltip_key in self._option_help_buttons:
-            help_button.setToolTip(get_text(tooltip_key))
+        for tooltip_button, tooltip_key in self._option_tooltip_buttons:
+            tooltip_button.setToolTip(get_text(tooltip_key))
         self.generate_button.setText(get_text("generate_button"))
         self.statusBar().showMessage(get_text(self._status_key))
 

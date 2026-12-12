@@ -41,12 +41,13 @@ _SAFE_PRIMARY_MATERIAL_IDS = tuple(
 )
 
 # Named, placeable artifacts from lom-decomp's FieldLandId enum. Home (Mailbox),
-# unnamed/unused/test records, and Lucemia's second-form record are excluded.
+# Flames (a special story-state land), unnamed/unused/test records, and Lucemia's
+# second-form record are excluded.
 _SAFE_ARTIFACT_IDS = (
     0x01, 0x02, 0x03, 0x04, 0x05,
     0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D,
     0x0F, 0x10, 0x11, 0x12, 0x13,
-    0x15, 0x17, 0x18, 0x19, 0x1A, 0x1B,
+    0x15, 0x18, 0x19, 0x1A, 0x1B,
     0x1E, 0x1F, 0x20,
 )
 _SAFE_ARTIFACT_ID_SET = frozenset(_SAFE_ARTIFACT_IDS)
@@ -61,14 +62,14 @@ _FIELD_DIRECT_ARTIFACT_GRANTS = {
         "function_address": 0x800C8830,
         "function_end": 0x800C8938,
         "award_function": 0x800CA1A0,
-        "safe_grant_count": 27,
+        "safe_grant_count": 26,
     },
     "jp": {
         "load_address": 0x8004FDD8,
         "function_address": 0x800C8400,
         "function_end": 0x800C8508,
         "award_function": 0x800C9D6C,
-        "safe_grant_count": 27,
+        "safe_grant_count": 26,
     },
 }
 
@@ -858,8 +859,9 @@ def _direct_artifact_grant_sites(
         if target != award_function:
             continue
 
-        # The argument is loaded in the JAL delay slot.  The initial Mailbox
-        # uses "move a0, zero" and unused slots use IDs outside the safe catalog.
+        # The argument is loaded in the JAL delay slot. The initial Mailbox
+        # uses "move a0, zero"; special and unused IDs are outside the safe
+        # catalog.
         delay_offset = offset + 4
         delay_instruction = struct.unpack_from("<I", decompressed_field, delay_offset)[0]
         if delay_instruction & 0xFFFF0000 != 0x24040000:
@@ -1019,7 +1021,8 @@ def randomize_artifact_event_rewards(
     ``award_land_artifacts`` command (opcode 0x03, command 11), and the direct
     grants in FIELD. Keeping one ID mapping across those references is required
     for an unlocked artifact to be the one the event later awards. Mailbox
-    (0x00), unnamed/unused/test IDs, and dynamic operands are excluded.
+    (0x00), Flames (0x17), unnamed/unused/test IDs, and dynamic operands are
+    excluded.
     """
     project = Path(project_directory).expanduser().resolve()
     ana = project / "ANA"

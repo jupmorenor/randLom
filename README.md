@@ -1,10 +1,10 @@
 # RandLom
 
-[English](README.md) | [Español](README.es.md)
+[English](README.md) | [Español](README.es.md) | [日本語](README.ja.md)
 
 RandLom is a desktop application for modifying a **Legend of Mana** PlayStation 1 disc image. It extracts the selected image, applies the requested randomizers to the game's files, and builds a new BIN/CUE image.
 
-The interface is available in English and Spanish. Use the **Language** menu to switch languages; the change applies immediately.
+The interface is available in English, Spanish, and Japanese. Use the **Language** menu to switch languages; the change applies immediately.
 
 ## Development note
 
@@ -41,7 +41,7 @@ Enable **Item shops** to reveal:
 
 ### Randomize artifacts
 
-**Randomize artifacts** permutes eligible artifact IDs across scene unlock commands and the direct grants in FIELD's default-land routine. It excludes the required Mailbox (`0x00`), unnamed or unused land records, and Lucemia's second-form record. The randomizer does not add reward destinations and preserves the eligible artifact pool without replacement.
+**Randomize artifacts** permutes eligible artifact IDs across scene unlock commands and the direct grants in FIELD's default-land routine. It excludes the required Mailbox (`0x00`), Flames (`0x17`), which is a special story-state land, unnamed or unused land records, and Lucemia's second-form record. The randomizer does not add reward destinations and preserves the eligible artifact pool without replacement.
 
 Artifact availability can be part of story progression. Some events may check for a specific artifact or depend on its placement, so this option can make progression difficult or block an event. The randomizer does not adjust those dependencies. Back up your saves and preferably start a new game when using this option; already-unlocked artifacts in an existing save are not changed retroactively.
 

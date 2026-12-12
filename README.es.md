@@ -1,10 +1,10 @@
 # RandLom
 
-[English](README.md) | [Español](README.es.md)
+[English](README.md) | [Español](README.es.md) | [日本語](README.ja.md)
 
 RandLom es una aplicación de escritorio para modificar imágenes de disco de **Legend of Mana** para PlayStation 1. Extrae la imagen seleccionada, aplica las aleatorizaciones solicitadas a los archivos del juego y construye una nueva imagen BIN/CUE.
 
-La interfaz está disponible en inglés y español. Usa el menú **Idioma** para cambiar el idioma; el cambio se aplica inmediatamente.
+La interfaz está disponible en inglés, español y japonés. Usa el menú **Idioma** para cambiar el idioma; el cambio se aplica inmediatamente.
 
 ## Nota sobre el desarrollo
 
@@ -41,7 +41,7 @@ Activa **Tiendas de objetos** para mostrar:
 
 ### Aleatorizar artefactos
 
-**Aleatorizar artefactos** permuta identificadores elegibles entre los comandos de desbloqueo de las escenas y las concesiones directas de la rutina de tierras predeterminadas de FIELD. Excluye el Mailbox (`0x00`), necesario para iniciar el juego, los registros de tierra sin nombre o sin uso y el registro de la segunda forma de Lucemia. No agrega destinos de recompensa y conserva el conjunto elegible sin reemplazo.
+**Aleatorizar artefactos** permuta identificadores elegibles entre los comandos de desbloqueo de las escenas y las concesiones directas de la rutina de tierras predeterminadas de FIELD. Excluye el Mailbox (`0x00`), necesario para iniciar el juego; The Flames (`0x17`), que es un registro especial del estado de la historia; los registros de tierra sin nombre o sin uso; y el registro de la segunda forma de Lucemia. No agrega destinos de recompensa y conserva el conjunto elegible sin reemplazo.
 
 La disponibilidad de artefactos puede formar parte de la progresión de la historia. Algunos eventos podrían comprobar un artefacto específico o depender de su colocación, por lo que esta opción puede dificultar el avance o bloquear un evento. El aleatorizador no ajusta esas dependencias. Haz una copia de seguridad de tus partidas y, de preferencia, comienza una partida nueva al activar esta opción; los artefactos ya desbloqueados en una partida existente no se cambian retroactivamente.
 
